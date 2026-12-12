@@ -1,5 +1,7 @@
 # env-check
 
+![tests](https://github.com/rcortez056-spec/env-check/actions/workflows/tests.yml/badge.svg)
+
 Will a stranger be able to run your code after they clone it?
 
 env-check reads your Python and JavaScript/TypeScript files, finds every environment variable they read (like `os.environ["API_KEY"]` or `process.env.PORT`), and compares that list with your `.env.example`. If the code needs a variable the example doesn't list, you get its name and the file and line where it is read.
