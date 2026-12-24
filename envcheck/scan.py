@@ -17,8 +17,17 @@ SYSTEM_VARS = {"PATH", "HOME", "USER", "PWD", "SHELL", "LANG", "TERM", "TMPDIR",
 
 EXAMPLE_NAMES = (".env.example", ".env.sample", ".env.template", "env.example")
 
-_JS_DOT = re.compile(r"\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)")
-_JS_BRACKET = re.compile(r"\bprocess\.env\[\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1\s*\]")
+# Values Vite itself provides on import.meta.env.
+VITE_BUILTINS = {"MODE", "DEV", "PROD", "SSR", "BASE_URL"}
+
+_JS_SOURCE = r"\b(process\.env|import\.meta\.env)"
+_JS_DOT = re.compile(_JS_SOURCE + r"(?:\?\.|\.)([A-Za-z_][A-Za-z0-9_]*)")
+_JS_BRACKET = re.compile(_JS_SOURCE + r"\[\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\2\s*\]")
+_JS_DESTRUCTURE = re.compile(
+    r"\b(?:const|let|var)\s*\{((?:[^{}]|\{[^{}]*\})*)\}\s*(?::\s*\w+\s*)?=\s*"
+    r"(process\.env|import\.meta\.env)\b(?![.\[?])")
+_JS_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+_JS_KEY = re.compile(r"""\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*(?::|=|$)""")
 _EXAMPLE_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
 
@@ -51,24 +60,41 @@ def _str_arg(call):
     return None
 
 
-def _is_os_environ(node):
-    return (
-        isinstance(node, ast.Attribute)
-        and node.attr == "environ"
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "os"
-    ) or (isinstance(node, ast.Name) and node.id == "environ")
+def _import_names(tree):
+    """The names `os`, `os.environ` and `os.getenv` are imported under in this file."""
+    modules, environs, getenvs = {"os"}, {"environ"}, {"getenv"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(a.asname for a in node.names if a.name == "os" and a.asname)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os" and node.level == 0:
+            for alias in node.names:
+                if alias.name == "environ":
+                    environs.add(alias.asname or alias.name)
+                elif alias.name == "getenv":
+                    getenvs.add(alias.asname or alias.name)
+    return modules, environs, getenvs
 
 
 def scan_python(text):
-    """Return [(name, line)] for os.environ[...], os.environ.get(...) and os.getenv(...)."""
+    """Return [(name, line)] for os.environ[...], os.environ.get(...) and os.getenv(...),
+    including when `os`, `environ` or `getenv` are imported under another name."""
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
         return []
+    modules, environs, getenvs = _import_names(tree)
+
+    def is_module(node):
+        return isinstance(node, ast.Name) and node.id in modules
+
+    def is_environ(node):
+        if isinstance(node, ast.Attribute):
+            return node.attr == "environ" and is_module(node.value)
+        return isinstance(node, ast.Name) and node.id in environs
+
     hits = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Subscript) and _is_os_environ(node.value):
+        if isinstance(node, ast.Subscript) and is_environ(node.value):
             key = node.slice
             if isinstance(key, ast.Constant) and isinstance(key.value, str):
                 hits.append((key.value, node.lineno))
@@ -77,25 +103,70 @@ def scan_python(text):
             name = _str_arg(node)
             if name is None:
                 continue
-            is_get = isinstance(func, ast.Attribute) and func.attr in ("get", "pop", "setdefault") and _is_os_environ(func.value)
+            is_get = isinstance(func, ast.Attribute) and func.attr in ("get", "pop", "setdefault") and is_environ(func.value)
             is_getenv = (
-                isinstance(func, ast.Attribute) and func.attr == "getenv"
-                and isinstance(func.value, ast.Name) and func.value.id == "os"
-            ) or (isinstance(func, ast.Name) and func.id == "getenv")
+                isinstance(func, ast.Attribute) and func.attr == "getenv" and is_module(func.value)
+            ) or (isinstance(func, ast.Name) and func.id in getenvs)
             if is_get or is_getenv:
                 hits.append((name, node.lineno))
     return hits
 
 
+def _top_level_parts(body):
+    """Split the inside of `{ ... }` at commas that are not inside brackets or quotes.
+    Returns [(offset, part)]."""
+    parts, depth, quote, start, i = [], 0, "", 0, 0
+    while i < len(body):
+        char = body[i]
+        if quote:
+            if char == "\\":
+                i += 1
+            elif char == quote:
+                quote = ""
+        elif char in "'\"`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append((start, body[start:i]))
+            start = i + 1
+        i += 1
+    parts.append((start, body[start:]))
+    return parts
+
+
+def _blank(match):
+    """Replace a comment with spaces so line numbers do not move."""
+    return re.sub(r"[^\n]", " ", match.group(0))
+
+
+def _destructured(text):
+    """[(name, line, source)] for `const { A, B: b, C = "x" } = process.env`."""
+    hits = []
+    for match in _JS_DESTRUCTURE.finditer(text):
+        body = _JS_COMMENT.sub(_blank, match.group(1))
+        for offset, part in _top_level_parts(body):
+            key = _JS_KEY.match(part)
+            if key:
+                position = match.start(1) + offset + key.start(2)
+                hits.append((key.group(2), text.count("\n", 0, position) + 1, match.group(2)))
+    return hits
+
+
 def scan_js(text):
-    """Return [(name, line)] for process.env.NAME and process.env["NAME"]."""
+    """Return [(name, line)] for process.env and import.meta.env reads: dot, bracket and
+    destructuring. Vite's built-in import.meta.env values are not reported."""
     hits = []
     for number, line in enumerate(text.splitlines(), start=1):
         for match in _JS_DOT.finditer(line):
-            hits.append((match.group(1), number))
+            hits.append((match.group(2), number, match.group(1)))
         for match in _JS_BRACKET.finditer(line):
-            hits.append((match.group(2), number))
-    return hits
+            hits.append((match.group(3), number, match.group(1)))
+    hits += _destructured(text)
+    return [(name, line) for name, line, source in sorted(hits, key=lambda h: h[1])
+            if not (source == "import.meta.env" and name in VITE_BUILTINS)]
 
 
 def scan_repo(root, ignore_dirs=()):

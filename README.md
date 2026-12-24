@@ -43,8 +43,9 @@ Options:
 
 | In the code | Found as a read of `NAME` |
 |-------------|---------------------------|
-| `os.environ["NAME"]`, `os.environ.get("NAME")`, `os.getenv("NAME")` | Python, including `from os import environ, getenv` |
-| `process.env.NAME`, `process.env["NAME"]` | `.js` `.jsx` `.mjs` `.cjs` `.ts` `.tsx` |
+| `os.environ["NAME"]`, `os.environ.get("NAME")`, `os.getenv("NAME")` | Python, including `from os import environ, getenv` and renamed imports like `import os as o` |
+| `process.env.NAME`, `process.env["NAME"]`, `const { NAME } = process.env` | `.js` `.jsx` `.mjs` `.cjs` `.ts` `.tsx` |
+| `import.meta.env.NAME` and the same forms | Vite style. Its built-ins `MODE`, `DEV`, `PROD`, `SSR` and `BASE_URL` are not reported |
 
 Folders like `node_modules`, `venv`, `.git`, `dist` and `build` are skipped. System variables like `PATH` and `HOME` are never reported.
 
@@ -52,7 +53,7 @@ Folders like `node_modules`, `venv`, `.git`, `dist` and `build` are skipped. Sys
 
 - It reads names only. It does not check values, and it does not read your real `.env`.
 - Names built while the program runs, like `os.environ[name]`, can't be seen.
-- Not followed: `import os as o`, destructuring like `const { PORT } = process.env`, `import.meta.env`, and copies of the whole environment like `dict(os.environ)`.
+- Not followed: copies of the whole environment like `dict(os.environ)` or `const env = process.env`.
 - JavaScript is matched as text, so a `process.env.NAME` inside a comment or a string counts as a read.
 - Only Python and JavaScript/TypeScript files are scanned. Other languages, Dockerfiles and CI files are not.
 - It is not a secret scanner. It does not look for keys committed to the repo or its history.

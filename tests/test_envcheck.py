@@ -51,6 +51,61 @@ class PythonScanTests(unittest.TestCase):
         self.assertEqual(scan_python("def broken(:\n"), [])
 
 
+class PythonAliasTests(unittest.TestCase):
+    def test_module_alias(self):
+        code = 'import os as o\na = o.environ["A"]\nb = o.getenv("B")\nc = o.environ.get("C")\n'
+        self.assertEqual(names(scan_python(code)), ["A", "B", "C"])
+
+    def test_environ_alias(self):
+        code = 'from os import environ as env\na = env["A"]\nb = env.get("B")\n'
+        self.assertEqual(names(scan_python(code)), ["A", "B"])
+
+    def test_getenv_alias(self):
+        code = 'from os import getenv as read\na = read("A")\n'
+        self.assertEqual(names(scan_python(code)), ["A"])
+
+    def test_alias_inside_a_function(self):
+        code = 'def f():\n    import os as system\n    return system.getenv("A")\n'
+        self.assertEqual(names(scan_python(code)), ["A"])
+
+    def test_same_name_from_another_module_is_ignored(self):
+        code = 'from config import environ as env\nimport json as o\nenv["A"]\no.getenv("B")\n'
+        self.assertEqual(scan_python(code), [])
+
+
+class JsDestructureTests(unittest.TestCase):
+    def test_simple(self):
+        self.assertEqual(names(scan_js("const { PORT, HOST } = process.env;")), ["HOST", "PORT"])
+
+    def test_rename_and_default(self):
+        code = 'let { PORT: port = 3000, API_URL = "http://a,b" } = process.env'
+        self.assertEqual(names(scan_js(code)), ["API_URL", "PORT"])
+
+    def test_default_with_commas_in_a_call(self):
+        self.assertEqual(names(scan_js("const { A = pick(x, y, z) } = process.env")), ["A"])
+
+    def test_multiline_keeps_line_numbers(self):
+        code = "const {\n  A, // first, not B\n  C,\n} = process.env;"
+        self.assertEqual(scan_js(code), [("A", 2), ("C", 3)])
+
+    def test_rest_is_skipped(self):
+        self.assertEqual(names(scan_js("const { A, ...rest } = process.env")), ["A"])
+
+    def test_other_objects_are_ignored(self):
+        self.assertEqual(scan_js("const { A } = config;\nconst { B } = process.env.nested;"),
+                         [("nested", 2)])
+
+    def test_import_meta_env(self):
+        code = 'a = import.meta.env.VITE_A; b = import.meta.env["VITE_B"];\nconst { VITE_C } = import.meta.env;'
+        self.assertEqual(names(scan_js(code)), ["VITE_A", "VITE_B", "VITE_C"])
+
+    def test_vite_builtins_are_not_reported(self):
+        self.assertEqual(scan_js("if (import.meta.env.DEV) {}\nconst { MODE } = import.meta.env"), [])
+
+    def test_optional_chaining(self):
+        self.assertEqual(names(scan_js("import.meta.env?.VITE_A")), ["VITE_A"])
+
+
 class JsScanTests(unittest.TestCase):
     def test_dot_and_bracket(self):
         code = 'const a = process.env.PORT;\nconst b = process.env["API_TOKEN"];\nconst c = process.env[\'OTHER\'];\n'
